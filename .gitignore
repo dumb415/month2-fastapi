@@ -1,7 +1,9 @@
-﻿# Secrets: never commit
+# Secrets: never commit
 .env
 # Virtual env: huge and machine-specific
 .venv/
 # Python bytecode cache
 __pycache__/
-*.pycbody.json
+*.pyc
+body.json
+
