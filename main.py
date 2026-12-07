@@ -1,15 +1,15 @@
 ﻿# ============================================================
-# main.py: FastAPI app (Month 2, through m2d10)
+# main.py: FastAPI app (Month 2, through m2d11)
 # Run:  uvicorn main:app --reload
 # ============================================================
 import os                                          # read environment variables
-from typing import Literal, Optional               # Literal = exact allowed values; Optional[X] = X or None
+from typing import AsyncIterator, Literal, Optional   # NEW (m2d11): AsyncIterator = type of an async generator's output
 
 import httpx                                       # async HTTP client (Day 5)
 from dotenv import load_dotenv                     # loads .env into environment variables
 from fastapi import FastAPI, HTTPException, Request   # Request = access to the raw incoming request
 from fastapi.middleware.cors import CORSMiddleware    # lets the browser frontend call this API (Day 4)
-from fastapi.responses import JSONResponse            # build a JSON response by hand
+from fastapi.responses import JSONResponse, StreamingResponse   # NEW (m2d11): StreamingResponse = sends a generator's output chunk by chunk
 from openai import APIError, AsyncOpenAI              # APIError = base class of all SDK errors; Async = non-blocking client
 from pydantic import BaseModel, Field                 # BaseModel = typed schema; Field = extra validation rules
 from supabase import Client, create_client            # Supabase Python client (Day 6)
@@ -149,11 +149,16 @@ def delete_item(item_id: int):                     # int type hint -> non-numeri
 # ------------------------------------------------------------
 # 8. POST /chat (Day 10): stateless LLM call; the client sends the history each time
 # ------------------------------------------------------------
-@app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest) -> ChatResponse:  # req is parsed + validated BEFORE this body runs
+def build_messages(req: ChatRequest) -> list[dict]:     # NEW (m2d11): extracted so /chat and /chat/stream share ONE copy (DRY)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]   # 1) system prompt first
     messages += [m.model_dump() for m in req.history]           # 2) past turns (model_dump: object -> dict)
     messages.append({"role": "user", "content": req.message})   # 3) the new message last
+    return messages
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(req: ChatRequest) -> ChatResponse:  # req is parsed + validated BEFORE this body runs
+    messages = build_messages(req)                 # CHANGED (m2d11): was 3 inline lines, now one call
 
     try:
         completion = await llm_client.chat.completions.create(
@@ -169,3 +174,38 @@ async def chat(req: ChatRequest) -> ChatResponse:  # req is parsed + validated B
     tokens = completion.usage.total_tokens if completion.usage else 0   # usage can be missing
 
     return ChatResponse(response=text, tokens_used=tokens)
+
+
+# ------------------------------------------------------------
+# 9. NEW (m2d11): POST /chat/stream: same input as /chat, but tokens arrive one by one
+# ------------------------------------------------------------
+async def token_stream(messages: list[dict]) -> AsyncIterator[str]:   # async def + yield = ASYNC GENERATOR (lazy Iterator<String> in Java)
+    try:
+        stream = await llm_client.chat.completions.create(   # await = wait for the connection to open, NOT for the full answer
+            model=LLM_MODEL,
+            messages=messages,
+            max_completion_tokens=1000,
+            stream=True,                           # THE key switch: returns an async iterator of chunks instead of one finished reply
+        )
+        async for chunk in stream:                 # async for = for-each where each step may wait on the network
+            if not chunk.choices:                  # some chunks have an empty choices list; [0] would raise IndexError
+                continue                           # skip to the next chunk (same as C++/Java continue)
+            delta = chunk.choices[0].delta.content # delta = only the NEW text in this chunk, not the whole message so far
+            if delta:                              # first/last chunks have content=None; yielding None would crash the stream
+                yield delta                        # hand ONE piece to StreamingResponse, then pause until it asks for the next
+    except APIError as e:                          # same error base class you already use in /chat
+        # The 200 status line is already sent once the first chunk goes out,
+        # so HTTPException can't work here. Report the error inside the stream instead.
+        yield f"\n[stream error: {type(e).__name__}]"   # class name only: never leak raw messages/keys to the client
+
+
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest) -> StreamingResponse:   # req is validated BEFORE streaming starts (bad input still gets a normal 422)
+    return StreamingResponse(
+        token_stream(build_messages(req)),         # pass the generator OBJECT; StreamingResponse calls next() on it for you
+        media_type="text/plain",                   # plain text = easiest for the Day 18 fetch() reader
+        headers={
+            "Cache-Control": "no-cache",           # stop caches from holding the stream
+            "X-Accel-Buffering": "no",             # tell nginx-style proxies not to buffer, or tokens arrive in one lump in production
+        },
+    )
