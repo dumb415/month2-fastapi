@@ -1,15 +1,15 @@
 ﻿# ============================================================
-# main.py: FastAPI app (Month 2, through m2d11)
+# main.py: FastAPI app (Month 2, through m2d12)
 # Run:  uvicorn main:app --reload
 # ============================================================
 import os                                          # read environment variables
-from typing import AsyncIterator, Literal, Optional   # NEW (m2d11): AsyncIterator = type of an async generator's output
+from typing import AsyncIterator, Literal, Optional   # AsyncIterator = type of an async generator's output
 
 import httpx                                       # async HTTP client (Day 5)
 from dotenv import load_dotenv                     # loads .env into environment variables
 from fastapi import FastAPI, HTTPException, Request   # Request = access to the raw incoming request
 from fastapi.middleware.cors import CORSMiddleware    # lets the browser frontend call this API (Day 4)
-from fastapi.responses import JSONResponse, StreamingResponse   # NEW (m2d11): StreamingResponse = sends a generator's output chunk by chunk
+from fastapi.responses import JSONResponse, StreamingResponse   # StreamingResponse = sends a generator's output chunk by chunk
 from openai import APIError, AsyncOpenAI              # APIError = base class of all SDK errors; Async = non-blocking client
 from pydantic import BaseModel, Field                 # BaseModel = typed schema; Field = extra validation rules
 from supabase import Client, create_client            # Supabase Python client (Day 6)
@@ -36,13 +36,35 @@ missing = [name for name, value in REQUIRED.items() if not value]   # list compr
 if missing:
     raise RuntimeError(f"Missing environment variables: {', '.join(missing)}")  # crash at startup, not mid-request
 
+# NEW (m2d12): tunable limits live in config, not buried inside function bodies
+MAX_HISTORY_CHARS = 12_000                         # 12_000 == 12000; underscores are only a readability separator in Python numbers
+
+# NEW (m2d12): replaces the old single SYSTEM_PROMPT constant
+SYSTEM_PROMPTS: dict[str, str] = {                 # dict[str, str] = type hint, like Java's Map<String, String>
+    "support": (                                   # ( "..." "..." ) = adjacent string literals auto-join into ONE string
+        "You are a friendly customer support agent. "
+        "Be concise and empathetic. If you don't know an answer, "
+        "say so and offer to escalate to a human. Never invent policies."
+    ),
+    "coding": (
+        "You are a senior software engineer. "
+        "Give correct, minimal code in fenced blocks, then a short explanation. "
+        "Point out edge cases and bugs you notice."
+    ),
+    "general": (
+        "You are a helpful assistant. Keep answers concise."   # same text as your old SYSTEM_PROMPT
+    ),
+}
+
+# NEW (m2d12): type alias. Literal[...] = value must be exactly one of these (like a Java enum).
+# Defined once here, so adding a mode later = edit this line + the dict above, nothing else.
+Mode = Literal["support", "coding", "general"]
+
 # ------------------------------------------------------------
 # 2. CLIENTS: create once, reuse for every request
 # ------------------------------------------------------------
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 llm_client = AsyncOpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL)
-
-SYSTEM_PROMPT = "You are a helpful assistant. Keep answers concise."
 
 # ------------------------------------------------------------
 # 3. APP + MIDDLEWARE
@@ -72,7 +94,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 
 # ------------------------------------------------------------
-# 5. PYDANTIC MODELS (Day 3 + Day 10)
+# 5. PYDANTIC MODELS (Day 3 + Day 10 + Day 12)
 # ------------------------------------------------------------
 class ItemCreate(BaseModel):                       # what the client SENDS
     name: str = Field(min_length=1, max_length=100)
@@ -85,13 +107,14 @@ class ItemResponse(BaseModel):                     # what the server RETURNS
 
 
 class HistoryMessage(BaseModel):                   # one past turn in a conversation
-    role: Literal["user", "assistant"]             # anything else -> automatic 422
+    role: Literal["user", "assistant"]             # "system" is deliberately NOT allowed: clients can't inject their own system prompt
     content: str = Field(min_length=1)
 
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     history: list[HistoryMessage] = []             # defaults to empty on first message (Pydantic copies it safely)
+    mode: Mode = "general"                         # NEW (m2d12): "= 'general'" makes it optional; any value outside Mode -> automatic 422
 
 
 class ChatResponse(BaseModel):
@@ -149,8 +172,18 @@ def delete_item(item_id: int):                     # int type hint -> non-numeri
 # ------------------------------------------------------------
 # 8. POST /chat (Day 10): stateless LLM call; the client sends the history each time
 # ------------------------------------------------------------
-def build_messages(req: ChatRequest) -> list[dict]:     # NEW (m2d11): extracted so /chat and /chat/stream share ONE copy (DRY)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]   # 1) system prompt first
+def build_messages(req: ChatRequest) -> list[dict]:     # shared by /chat and /chat/stream (DRY)
+    # NEW (m2d12): GUARD. Runs before any paid LLM call, so rejected requests cost $0.
+    total_chars = sum(len(m.content) for m in req.history) + len(req.message)
+    # sum(<generator>) = add up len() of every history item; like stream().mapToInt(...).sum() in Java
+    if total_chars > MAX_HISTORY_CHARS:
+        raise HTTPException(                       # stops this function immediately and returns the HTTP error
+            status_code=400,                       # 400 = client sent something we won't process
+            detail=f"Conversation too long ({total_chars} chars, max {MAX_HISTORY_CHARS}). Start a new chat.",
+        )                                          # message tells the user what to DO, not just what failed
+
+    system_prompt = SYSTEM_PROMPTS[req.mode]       # NEW (m2d12): direct lookup is safe because Literal already guaranteed a valid key
+    messages = [{"role": "system", "content": system_prompt}]   # 1) system prompt first, always server-chosen
     messages += [m.model_dump() for m in req.history]           # 2) past turns (model_dump: object -> dict)
     messages.append({"role": "user", "content": req.message})   # 3) the new message last
     return messages
@@ -158,7 +191,7 @@ def build_messages(req: ChatRequest) -> list[dict]:     # NEW (m2d11): extracted
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> ChatResponse:  # req is parsed + validated BEFORE this body runs
-    messages = build_messages(req)                 # CHANGED (m2d11): was 3 inline lines, now one call
+    messages = build_messages(req)                 # guard + mode prompt both happen inside this call
 
     try:
         completion = await llm_client.chat.completions.create(
@@ -177,7 +210,7 @@ async def chat(req: ChatRequest) -> ChatResponse:  # req is parsed + validated B
 
 
 # ------------------------------------------------------------
-# 9. NEW (m2d11): POST /chat/stream: same input as /chat, but tokens arrive one by one
+# 9. POST /chat/stream (m2d11): same input as /chat, but tokens arrive one by one
 # ------------------------------------------------------------
 async def token_stream(messages: list[dict]) -> AsyncIterator[str]:   # async def + yield = ASYNC GENERATOR (lazy Iterator<String> in Java)
     try:
@@ -201,6 +234,8 @@ async def token_stream(messages: list[dict]) -> AsyncIterator[str]:   # async de
 
 @app.post("/chat/stream")
 async def chat_stream(req: ChatRequest) -> StreamingResponse:   # req is validated BEFORE streaming starts (bad input still gets a normal 422)
+    # NOTE (m2d12): build_messages(req) is evaluated HERE, before StreamingResponse exists.
+    # So the 400 guard still returns a clean HTTP error instead of failing mid-stream.
     return StreamingResponse(
         token_stream(build_messages(req)),         # pass the generator OBJECT; StreamingResponse calls next() on it for you
         media_type="text/plain",                   # plain text = easiest for the Day 18 fetch() reader
